@@ -539,6 +539,25 @@ monitor_achieved_rates()
 
 # GENERIC PINGER START AND STOP FUNCTIONS
 
+# Relay a pinger's stdout to main_fd one line at a time, so that every line is
+# a single atomic write. External ping binaries (fping/tsping/ping) block-buffer
+# their stdout when it is a pipe; a flush larger than PIPE_BUF is therefore not
+# atomic and can be interleaved mid-line with the SARS monitor's writes on the
+# shared main_fd (the "welding" corruption that the sanitize guards only mask).
+# Relaying makes every ping line atomic, removing the interleaving at the source.
+# The pinger's own PID is still ${!} (the relay is a separate process
+# substitution that exits on EOF once the pinger dies), so the start/stop/kill
+# lifecycle is unaffected. The irtt/gawk pinger already fflush()es per line and
+# is intentionally left writing to main_fd directly.
+pinger_relay_to_main_fd()
+{
+	local line
+	while IFS= read -r line
+	do
+		printf '%s\n' "${line}" >&"${main_fd}"
+	done
+}
+
 start_pinger()
 {
 	local pinger=${1}
@@ -586,23 +605,23 @@ start_pinger()
 		tsping)
 			# accommodate present tsping interval/sleep handling to prevent ping flood with only one pinger
 			(( tsping_sleep_time = no_pingers == 1 ? ping_response_interval_ms : 0 ))
-			${ping_prefix_string} tsping ${ping_extra_args} --print-timestamps --machine-readable=, --sleep-time "${tsping_sleep_time}" --target-spacing "${ping_response_interval_ms}" "${reflectors[@]:0:${no_pingers}}" 2>/dev/null >&"${main_fd}" &
+			${ping_prefix_string} tsping ${ping_extra_args} --print-timestamps --machine-readable=, --sleep-time "${tsping_sleep_time}" --target-spacing "${ping_response_interval_ms}" "${reflectors[@]:0:${no_pingers}}" 2>/dev/null > >(pinger_relay_to_main_fd) &
 			pinger_pids[0]=${!}
 			proc_pids['tsping_pinger']=${pinger_pids[0]}
 			;;
 		fping)
-			${ping_prefix_string} fping ${ping_extra_args} --timestamp --loop --period "${reflector_ping_interval_ms}" --interval "${ping_response_interval_ms}" --timeout 10000 "${reflectors[@]:0:${no_pingers}}" 2> /dev/null >&"${main_fd}" &
+			${ping_prefix_string} fping ${ping_extra_args} --timestamp --loop --period "${reflector_ping_interval_ms}" --interval "${ping_response_interval_ms}" --timeout 10000 "${reflectors[@]:0:${no_pingers}}" 2> /dev/null > >(pinger_relay_to_main_fd) &
 			pinger_pids[0]=${!}
 			proc_pids['fping_pinger']=${pinger_pids[0]}
 			;;
 		fping-ts)
-			${ping_prefix_string} fping ${ping_extra_args} --timestamp --loop --period "${reflector_ping_interval_ms}" --interval "${ping_response_interval_ms}" --timeout 10000 --icmp-timestamp "${reflectors[@]:0:${no_pingers}}" 2> /dev/null >&"${main_fd}" &
+			${ping_prefix_string} fping ${ping_extra_args} --timestamp --loop --period "${reflector_ping_interval_ms}" --interval "${ping_response_interval_ms}" --timeout 10000 --icmp-timestamp "${reflectors[@]:0:${no_pingers}}" 2> /dev/null > >(pinger_relay_to_main_fd) &
 			pinger_pids[0]=${!}
 			proc_pids['fping_pinger']=${pinger_pids[0]}
 			;;
 		ping)
 			sleep_until_next_pinger_time_slot "${pinger}"
-			${ping_prefix_string} ping ${ping_extra_args} -D -n -i "${reflector_ping_interval_s}" "${reflectors[pinger]}" 2> /dev/null >&"${main_fd}" &
+			${ping_prefix_string} ping ${ping_extra_args} -D -n -i "${reflector_ping_interval_s}" "${reflectors[pinger]}" 2> /dev/null > >(pinger_relay_to_main_fd) &
 			pinger_pids[pinger]=${!}
 			proc_pids["ping_${pinger}_pinger"]=${pinger_pids[pinger]}
 			;;
