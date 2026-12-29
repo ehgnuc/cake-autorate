@@ -1474,6 +1474,12 @@ do
 		SARS)
 			if (($# == 3))
 			then
+				# Sanitize (12-28): discard pipe-interleaved corrupted SARS lines (md §八点十六)
+				if [[ ${2} == *[!0-9]* || ${3} == *[!0-9]* ]]
+				then
+					log_msg "DEBUG" "Sanitize: discarding corrupted SARS line: ${pinger_line}"
+					continue
+				fi
 				achieved_rate_kbps[DL]=${2} achieved_rate_kbps[UL]=${3} achieved_rate_updated[DL]=1 achieved_rate_updated[UL]=1
 				((
 					load_percent[DL]=100*achieved_rate_kbps[DL]/shaper_rate_kbps[DL],
@@ -1518,19 +1524,41 @@ do
 				tsping)
 					if (($# == 10))
 					then
+						# Sanitize (12-28): discard pipe-interleaved corrupted tsping lines (md §八点十六)
+						if [[ ${1} == *[!0-9.]* || ${2} == *[!0-9.]* || ${3} == *[!0-9]* || ${9} == *[!0-9-]* || ${10} == *[!0-9-]* ]]
+						then
+							log_msg "DEBUG" "Sanitize: discarding corrupted tsping line: ${pinger_line}"
+							continue
+						fi
 						timestamp=${1} reflector=${2} seq=${3} dl_owd_ms=${9} ul_owd_ms=${10} reflector_response=1
 					fi
 					;;
 				fping)
 					if (($# == 12)) && [[ ${7} != *[!0-9.]* ]]
 					then
+						# Sanitize (12-28): discard pipe-interleaved corrupted fping lines (md §八点十六)
+						_fpts=${1#[}; _fpts=${_fpts%]}
+						_fsq=${4#[}; _fsq=${_fsq%,]}; _fsq=${_fsq%]}
+						if [[ ${_fpts} == *[!0-9.]* || ${2} == *[!0-9.]* || ${_fsq} == *[!0-9]* ]]
+						then
+							log_msg "DEBUG" "Sanitize: discarding corrupted fping line: ${pinger_line}"
+							continue
+						fi
 						timestamp=${1} reflector=${2} seq=${4} rtt_ms=${7} reflector_response=1
 					fi
 					;;
 				fping-ts)
 					if (($# == 17))
 					then
-						timestamp=${1} reflector=${2} seq=${4} originate=${14#Originate=}000 received=${15#Receive=}000 transmit=${16#Transmit=}000 finished=${17#Localreceive=}000 reflector_response=1
+						# Sanitize (12-28): discard pipe-interleaved corrupted fping-ts lines (md §八点十六)
+						_ts=${1#[}; _ts=${_ts%]}
+						_fo=${14#Originate=}; _fr=${15#Receive=}; _ftx=${16#Transmit=}; _ff=${17#Localreceive=}
+						if [[ ${_ts} == *[!0-9.]* || ${2} == *[!0-9.]* || ${4} == *[!0-9]* || ${_fo} == *[!0-9.]* || ${_fr} == *[!0-9.]* || ${_ftx} == *[!0-9.]* || ${_ff} == *[!0-9.]* ]]
+						then
+							log_msg "DEBUG" "Sanitize: discarding corrupted fping-ts line: ${pinger_line}"
+							continue
+						fi
+						timestamp=${_ts} reflector=${2} seq=${4} originate=${_fo}000 received=${_fr}000 transmit=${_ftx}000 finished=${_ff}000 reflector_response=1
 					fi
 					;;
 				ping)
