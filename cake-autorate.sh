@@ -14,7 +14,7 @@
 # Author and maintainer: lynxthecat
 # Contributors:  rany2; moeller0; richb-hanover
 
-cake_autorate_version="3.6.0-beta1"
+cake_autorate_version="3.6.0-beta2"
 
 ## cake-autorate uses multiple asynchronous processes including:
 ## main - main process
@@ -1297,6 +1297,12 @@ printf -v startup_wait_us %.0f "${startup_wait_s}e6"
 printf -v global_ping_response_timeout_us %.0f "${global_ping_response_timeout_s}e6"
 printf -v bufferbloat_refractory_period_us %.0f "${bufferbloat_refractory_period_ms}e3"
 printf -v decay_refractory_period_us %.0f "${decay_refractory_period_ms}e3"
+printf -v fixed_line_probe_window_us %.0f "${fixed_line_probe_window_ms}e3"
+printf -v fixed_line_probe_upstream_passive_us %.0f "${fixed_line_probe_upstream_passive_s}e6"
+printf -v fixed_line_probe_attrib_reset_us %.0f "${fixed_line_probe_attrib_reset_s}e6"
+
+# The attribution probe is fixed-line-only: never let it touch variable-line behaviour
+(( fixed_line_mode )) || fixed_line_probe=0
 
 ((
 	reflector_replacement_interval_us=reflector_replacement_interval_mins*60*1000000,
@@ -1436,6 +1442,16 @@ t_last_decay_us[DL]=${t_start_us} t_last_decay_us[UL]=${t_start_us} \
 t_last_reflector_health_check_us=${t_start_us} \
 t_sustained_connection_idle_us=0 t_last_connection_idle_us=${t_start_us} reflectors_last_timestamp_us=${t_start_us} \
 pingers_t_start_us=${t_start_us} t_last_reflector_replacement_us=${t_start_us} t_last_reflector_comparison_us=${t_start_us}
+
+# Phase 2 attribution probe state (fixed line mode only; knobs in defaults.sh)
+probe_state[DL]=0 probe_state[UL]=0 \
+probe_start_us[DL]=0 probe_start_us[UL]=0 probe_end_us[DL]=0 probe_end_us[UL]=0 \
+probe_pre_rate_kbps[DL]=0 probe_pre_rate_kbps[UL]=0 probe_pre_avg_us[DL]=0 probe_pre_avg_us[UL]=0 \
+probe_cooldown_until_us[DL]=0 probe_cooldown_until_us[UL]=0 \
+probe_sum_dl_delta_us=0 probe_n_dl=0 probe_sum_ul_delta_us=0 probe_n_ul=0 \
+attrib_ours[DL]=0 attrib_ours[UL]=0 \
+upstream_passive_until_us[DL]=0 upstream_passive_until_us[UL]=0 \
+t_last_bb_seen_us[DL]=0 t_last_bb_seen_us[UL]=0
 
 for ((pinger=0; pinger < no_pingers; pinger++))
 do
@@ -1806,17 +1822,112 @@ do
 					++delays_idx == bufferbloat_detection_window && (delays_idx=0)
 				))
 
+				# Phase 2: accumulate per-direction OWD deltas while an attribution probe runs
+				(( probe_state[DL] )) && (( probe_sum_dl_delta_us+=dl_owd_delta_us, ++probe_n_dl ))
+				(( probe_state[UL] )) && (( probe_sum_ul_delta_us+=ul_owd_delta_us, ++probe_n_ul ))
+
 				# Update shaper rates
 				for ((direction=DL; direction<=UL; direction++))
 				do
+					# Phase 2: attribution probe bookkeeping (fixed line mode only)
+					if (( fixed_line_probe ))
+					then
+						(( bufferbloat_detected[direction] )) && t_last_bb_seen_us[direction]=${t_start_us}
+						if (( (attrib_ours[direction] || t_start_us < upstream_passive_until_us[direction]) && ((t_start_us - t_last_bb_seen_us[direction]) > fixed_line_probe_attrib_reset_us) ))
+						then
+							attrib_ours[direction]=0 upstream_passive_until_us[direction]=0
+							log_msg "DEBUG" "PROBE: ${direction_name[direction]} attribution reset (no bufferbloat for ${fixed_line_probe_attrib_reset_s}s)"
+						fi
+					fi
+					if (( fixed_line_probe && probe_state[direction] ))
+					then
+						# probing: normal rate adjustments are frozen; evaluate the verdict once
+						# the observation window has elapsed
+						if (( t_start_us >= probe_end_us[direction] ))
+						then
+							if (( direction == DL ))
+							then
+								if (( probe_n_dl >= fixed_line_probe_min_samples ))
+								then
+									probe_avg_us=$((probe_sum_dl_delta_us/probe_n_dl)) probe_n_used=${probe_n_dl}
+								else
+									probe_avg_us=-1 probe_n_used=${probe_n_dl}
+								fi
+							else
+								if (( probe_n_ul >= fixed_line_probe_min_samples ))
+								then
+									probe_avg_us=$((probe_sum_ul_delta_us/probe_n_ul)) probe_n_used=${probe_n_ul}
+								else
+									probe_avg_us=-1 probe_n_used=${probe_n_ul}
+								fi
+							fi
+							probe_pre_avg=${probe_pre_avg_us[direction]}
+							if (( probe_avg_us < 0 || probe_pre_avg <= 0 ))
+							then
+								probe_verdict="inconclusive"
+							elif (( probe_avg_us*1000 >= probe_pre_avg*fixed_line_probe_rise_permille ))
+							then
+								probe_verdict="ours"
+							elif (( probe_avg_us*1000 <= probe_pre_avg*fixed_line_probe_fall_permille ))
+							then
+								probe_verdict="resolved"
+							else
+								probe_verdict="upstream"
+							fi
+							# revert the temporary probe raise; the pre-probe rate resumes under the
+							# original rules from the next sample onwards
+							shaper_rate_kbps[direction]=${probe_pre_rate_kbps[direction]}
+							case ${probe_verdict} in
+								ours)
+									attrib_ours[direction]=1
+									;;
+								upstream)
+									upstream_passive_until_us[direction]=$((t_start_us+fixed_line_probe_upstream_passive_us))
+									;;
+								inconclusive)
+									probe_cooldown_until_us[direction]=$((t_start_us+fixed_line_probe_window_us))
+									;;
+							esac
+							probe_state[direction]=0
+							if (( direction == DL ))
+							then
+								probe_sum_dl_delta_us=0 probe_n_dl=0
+							else
+								probe_sum_ul_delta_us=0 probe_n_ul=0
+							fi
+							log_msg "DEBUG" "PROBE: ${direction_name[direction]} verdict=${probe_verdict} pre_avg_us=${probe_pre_avg} probe_avg_us=${probe_avg_us} samples=${probe_n_used} rate_restored_kbps=${shaper_rate_kbps[direction]}"
+						fi
+					elif (( fixed_line_probe && bufferbloat_detected[direction] && load_state[direction] != LOAD_IDLE && ! attrib_ours[direction] && t_start_us >= upstream_passive_until_us[direction] && t_start_us >= probe_cooldown_until_us[direction] && t_start_us > (t_last_bufferbloat_us[direction]+bufferbloat_refractory_period_us) && avg_owd_delta_us[direction] > 0 && shaper_rate_kbps[direction]*1000 <= base_shaper_rate_kbps[direction]*fixed_line_probe_regime_permille ))
+					then
+						# Phase 2 trigger: bufferbloat under load in the low-rate regime - probe for
+						# attribution instead of reducing (design: Eric, 2027-01)
+						probe_state[direction]=1
+						probe_start_us[direction]=${t_start_us}
+						probe_end_us[direction]=$((t_start_us+fixed_line_probe_window_us))
+						probe_pre_rate_kbps[direction]=${shaper_rate_kbps[direction]}
+						probe_pre_avg_us[direction]=${avg_owd_delta_us[direction]}
+						if (( direction == DL ))
+						then
+							probe_sum_dl_delta_us=0 probe_n_dl=0
+						else
+							probe_sum_ul_delta_us=0 probe_n_ul=0
+						fi
+						shaper_rate_kbps[direction]=$((shaper_rate_kbps[direction]*fixed_line_probe_raise_permille/1000))
+						log_msg "DEBUG" "PROBE: ${direction_name[direction]} triggered load_state=${load_state_name[${load_state[direction]}]} pre_rate_kbps=${probe_pre_rate_kbps[direction]} raised_to_kbps=${shaper_rate_kbps[direction]} pre_avg_us=${probe_pre_avg_us[direction]} window_ms=${fixed_line_probe_window_ms}"
 					# bufferbloat detected, so decrease the rate providing not inside bufferbloat refractory period
-					if (( bufferbloat_detected[direction] ))
+					elif (( bufferbloat_detected[direction] ))
 					then
 						if (( fixed_line_mode && load_state[direction] == LOAD_IDLE ))
 						then
 							# fixed line mode: an idle direction holds its baseline rate. Upstream
 							# latency spikes are not caused by our traffic, so no reduction applies;
 							# baseline is the floor for an idle direction (design: Eric, 2027-01).
+							:
+						elif (( fixed_line_probe && t_start_us < upstream_passive_until_us[direction] ))
+						then
+							# Phase 2: latency did not respond to the probe raise - the congestion is
+							# attributed to the upstream/shared segment, so the baseline holds and no
+							# reduction applies (design: Eric, 2027-01).
 							:
 						elif (( t_start_us > (t_last_bufferbloat_us[direction]+bufferbloat_refractory_period_us) ))
 						then
@@ -1939,6 +2050,12 @@ do
 					((bufferbloat_detected[UL])) && load_condition[UL]+=_bb
 					((fixed_line_mode && bufferbloat_detected[DL] && load_state[DL] == LOAD_IDLE)) && load_condition[DL]+=_hold
 					((fixed_line_mode && bufferbloat_detected[UL] && load_state[UL] == LOAD_IDLE)) && load_condition[UL]+=_hold
+					((fixed_line_probe && probe_state[DL])) && load_condition[DL]+=_probe
+					((fixed_line_probe && probe_state[UL])) && load_condition[UL]+=_probe
+					((fixed_line_probe && attrib_ours[DL] && bufferbloat_detected[DL] && load_state[DL] != LOAD_IDLE)) && load_condition[DL]+=_ours
+					((fixed_line_probe && attrib_ours[UL] && bufferbloat_detected[UL] && load_state[UL] != LOAD_IDLE)) && load_condition[UL]+=_ours
+					((fixed_line_probe && ! probe_state[DL] && bufferbloat_detected[DL] && load_state[DL] != LOAD_IDLE && t_start_us < upstream_passive_until_us[DL])) && load_condition[DL]+=_upstream
+					((fixed_line_probe && ! probe_state[UL] && bufferbloat_detected[UL] && load_state[UL] != LOAD_IDLE && t_start_us < upstream_passive_until_us[UL])) && load_condition[UL]+=_upstream
 				fi
 
 				if (( output_processing_stats ))

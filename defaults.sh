@@ -48,6 +48,27 @@ log_file_path_override=""
 # Default 0 preserves the original variable-line behaviour.
 fixed_line_mode=0
 
+# Attribution probe (phase 2, fixed line mode only): when bufferbloat is
+# detected in a direction that carries traffic (non-idle), instead of reducing
+# immediately, temporarily raise the rate and watch whether latency responds:
+#   latency rises with the raise -> our traffic causes it -> revert, then reduce
+#     under the original rules
+#   latency flat                 -> upstream/shared segment -> revert and hold
+#     (passive: no reduction until attribution resets)
+#   latency falls                -> resolving -> revert, no action
+# Probe raises only ever apply in the low-rate regime (rate <= base x
+# fixed_line_probe_regime_permille), so at low baselines they stay far below
+# capacity and cannot worsen latency during the observation window.
+fixed_line_probe=0
+fixed_line_probe_raise_permille=1300      # probe raise: rate x 1300/1000 (+30%)
+fixed_line_probe_window_ms=3000           # observation window per probe
+fixed_line_probe_rise_permille=1300       # verdict ours: probe avg >= pre x 1.3
+fixed_line_probe_fall_permille=750        # verdict resolved: probe avg <= pre x 0.75
+fixed_line_probe_regime_permille=2000     # only probe when rate <= base x 2.0
+fixed_line_probe_min_samples=10           # fewer samples -> inconclusive verdict
+fixed_line_probe_upstream_passive_s=120   # upstream verdict: passive hold duration
+fixed_line_probe_attrib_reset_s=10        # attribution resets after this long without bufferbloat
+
 ### For multihomed setups, it is the responsibility of the user to ensure that the probes
 ### sent by this instance of cake-autorate actually travel through these interfaces.
 ### See ping_extra_args and ping_prefix_string
