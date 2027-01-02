@@ -41,6 +41,13 @@ log_file_path_override=""
 
 # *** STANDARD CONFIGURATION OPTIONS ***
 
+# fixed line mode: when enabled (1), an idle direction (achieved rate below
+# connection_active_thr_kbps) holds its baseline shaper rate: bufferbloat
+# reductions never apply while idle, so upstream latency spikes cannot push
+# the rate below baseline. Active (non-idle) directions behave as normal.
+# Default 0 preserves the original variable-line behaviour.
+fixed_line_mode=0
+
 ### For multihomed setups, it is the responsibility of the user to ensure that the probes
 ### sent by this instance of cake-autorate actually travel through these interfaces.
 ### See ping_extra_args and ping_prefix_string

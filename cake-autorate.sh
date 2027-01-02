@@ -14,7 +14,7 @@
 # Author and maintainer: lynxthecat
 # Contributors:  rany2; moeller0; richb-hanover
 
-cake_autorate_version="3.3.0-PRERELEASE"
+cake_autorate_version="3.6.0-beta1"
 
 ## cake-autorate uses multiple asynchronous processes including:
 ## main - main process
@@ -1812,7 +1812,13 @@ do
 					# bufferbloat detected, so decrease the rate providing not inside bufferbloat refractory period
 					if (( bufferbloat_detected[direction] ))
 					then
-						if (( t_start_us > (t_last_bufferbloat_us[direction]+bufferbloat_refractory_period_us) ))
+						if (( fixed_line_mode && load_state[direction] == LOAD_IDLE ))
+						then
+							# fixed line mode: an idle direction holds its baseline rate. Upstream
+							# latency spikes are not caused by our traffic, so no reduction applies;
+							# baseline is the floor for an idle direction (design: Eric, 2027-01).
+							:
+						elif (( t_start_us > (t_last_bufferbloat_us[direction]+bufferbloat_refractory_period_us) ))
 						then
 							if (( compensated_avg_owd_delta_max_adjust_down_thr_us[direction] <= compensated_owd_delta_delay_thr_us[direction] ))
 							then
@@ -1931,6 +1937,8 @@ do
 					load_condition[UL]="ul_${load_state_name[${load_state[UL]}]}"
 					((bufferbloat_detected[DL])) && load_condition[DL]+=_bb
 					((bufferbloat_detected[UL])) && load_condition[UL]+=_bb
+					((fixed_line_mode && bufferbloat_detected[DL] && load_state[DL] == LOAD_IDLE)) && load_condition[DL]+=_hold
+					((fixed_line_mode && bufferbloat_detected[UL] && load_state[UL] == LOAD_IDLE)) && load_condition[UL]+=_hold
 				fi
 
 				if (( output_processing_stats ))
